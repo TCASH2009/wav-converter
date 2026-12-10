@@ -13,6 +13,7 @@
 </head>
 <body>
 <h1>Convert to WAV</h1>
+<p>Outputs 3CX-ready WAV: PCM, 8 kHz, 16-bit, mono.</p>
 <label id="drop">
   Drop an audio or video file here, or click to choose (max 500 MB)
   <input id="file" type="file" accept="audio/*,video/*" style="position:absolute;opacity:0;width:1px">
@@ -37,8 +38,12 @@ async function convert(file) {
     const ctx = new AudioContext();
     const audio = await ctx.decodeAudioData(await file.arrayBuffer());
     ctx.close();
+    // 3CX prompt format: PCM, 8 kHz, 16-bit, mono. Rendering into a 1-channel 8 kHz context resamples and mixes down.
+    const oc = new OfflineAudioContext(1, Math.max(1, Math.ceil(audio.duration * 8000)), 8000);
+    const src = oc.createBufferSource();
+    src.buffer = audio; src.connect(oc.destination); src.start();
     const a = document.createElement('a');
-    a.href = URL.createObjectURL(encodeWav(audio));
+    a.href = URL.createObjectURL(encodeWav(await oc.startRendering()));
     a.download = file.name.replace(/\.[^.]*$/, '') + '.wav';
     a.click();
     setTimeout(() => URL.revokeObjectURL(a.href), 60000);
