@@ -8,22 +8,25 @@
   body { font-family: system-ui, sans-serif; max-width: 540px; margin: 60px auto; padding: 0 16px; color: #222; }
   #drop { display: block; border: 2px dashed #888; border-radius: 12px; padding: 48px 16px; text-align: center; cursor: pointer; }
   #drop.over, #drop:focus-within { background: #eef; }
+  #clean { width: 20px; height: 20px; vertical-align: middle; }
   small { color: #666; }
 </style>
 </head>
 <body>
 <h1>Convert to WAV</h1>
-<p>Outputs 3CX-ready WAV (PCM, 8 kHz, 16-bit, mono), with the voice cleaned up for phone playback: background noise and rumble removed, speech made clearer, volume evened out and normalized.</p>
+<p>Outputs 3CX-ready WAV (PCM, 8 kHz, 16-bit, mono), with the voice cleaned up for phone playback: background noise removed by AI, rumble cut, speech made clearer, volume evened out and normalized.</p>
 <label id="drop">
   Drop an audio or video file here, or click to choose (max 500 MB)
   <input id="file" type="file" accept="audio/*,video/*" style="position:absolute;opacity:0;width:1px">
 </label>
+<p><label><input id="clean" type="checkbox" checked> Remove background noise (AI). Turn off for music, such as hold music.</label></p>
 <p id="msg" role="status" aria-live="polite"></p>
-<small>Your file is converted on your own device. Nothing is uploaded.</small>
+<small>Your file is converted on your own device. Nothing is uploaded.
+Noise removal by <a href="https://github.com/Rikorose/DeepFilterNet">DeepFilterNet</a> (MIT / Apache-2.0).</small>
 
 <script>
 const MAX_BYTES = 500 * 1024 * 1024;
-const drop = document.getElementById('drop'), input = document.getElementById('file'), msg = document.getElementById('msg');
+const drop = document.getElementById('drop'), input = document.getElementById('file'), msg = document.getElementById('msg'), clean = document.getElementById('clean');
 
 drop.ondragover = e => { e.preventDefault(); drop.classList.add('over'); };
 drop.ondragleave = () => drop.classList.remove('over');
@@ -38,9 +41,16 @@ async function convert(file) {
     const ctx = new AudioContext();
     const audio = await ctx.decodeAudioData(await file.arrayBuffer());
     ctx.close();
-    msg.textContent = 'Removing background noise and cleaning up the voice...';
-    await new Promise(r => setTimeout(r, 30)); // let the message paint before the long noise-removal loop
-    const out = normalize(await polish(denoise(await resample8k(await bandLimit(audio)))));
+    msg.textContent = 'Removing background noise...';
+    const voice = await mono48k(audio);
+    let ai = clean.checked;
+    if (ai) try { voice.copyToChannel(await deepFilter(voice.getChannelData(0).slice()), 0); }
+    catch (e) { ai = false; console.warn('DeepFilterNet unavailable, using the basic noise filter:', e); }
+    msg.textContent = 'Cleaning up the voice...';
+    await new Promise(r => setTimeout(r, 30)); // let the message paint
+    let out = await resample8k(await bandLimit(voice));
+    if (clean.checked && !ai) out = denoise(out);
+    out = normalize(await polish(out));
     const a = document.createElement('a');
     a.href = URL.createObjectURL(encodeWav(out));
     a.download = file.name.replace(/\.[^.]*$/, '') + '.wav';
@@ -63,12 +73,32 @@ function render(oc, audio, chain) {
   return oc.startRendering();
 }
 
-// At the original sample rate, mixed to mono: cut rumble below 100 Hz, and cut above 3.6 kHz with a steep
-// 8th-order Butterworth so the voice stays bright up to the 8 kHz format's limit without aliasing grit.
+// Mixed to mono at the 48 kHz DeepFilterNet expects, with rumble below 100 Hz cut
+function mono48k(audio) {
+  const oc = new OfflineAudioContext(1, Math.max(1, Math.ceil(audio.duration * 48000)), 48000);
+  return render(oc, audio, [biquad(oc, 'highpass', 100, 0.707), biquad(oc, 'highpass', 100, 0.707)]);
+}
+
+// DeepFilterNet AI noise removal, in a background worker so the page stays responsive
+let dfWorker;
+function deepFilter(samples) {
+  dfWorker ??= new Worker('deepfilternet/worker.js');
+  return new Promise((resolve, reject) => {
+    dfWorker.onerror = e => reject(new Error(e.message || 'worker failed'));
+    dfWorker.onmessage = ({ data }) => {
+      if (data.progress != null) msg.textContent = 'Removing background noise... ' + Math.round(data.progress * 100) + '%';
+      else if (data.error) reject(new Error(data.error));
+      else resolve(data.out);
+    };
+    dfWorker.postMessage({ samples }, [samples.buffer]);
+  });
+}
+
+// Cut above 3.6 kHz with a steep 8th-order Butterworth so the voice stays bright up to the 8 kHz format's limit
+// without aliasing grit
 function bandLimit(audio) {
   const oc = new OfflineAudioContext(1, audio.length, audio.sampleRate);
-  return render(oc, audio, [biquad(oc, 'highpass', 100, 0.707), biquad(oc, 'highpass', 100, 0.707),
-    ...[0.5098, 0.6013, 0.9000, 2.5629].map(q => biquad(oc, 'lowpass', 3600, q))]);
+  return render(oc, audio, [0.5098, 0.6013, 0.9000, 2.5629].map(q => biquad(oc, 'lowpass', 3600, q)));
 }
 
 // At 8 kHz: lift speech presence, then even out loud and quiet words
@@ -79,7 +109,7 @@ function polish(audio) {
   return render(oc, audio, [biquad(oc, 'peaking', 2500, 1, 3), comp]);
 }
 
-// Background noise removal by spectral subtraction. The noise profile is learned from the quietest 10% of the
+// Backup noise removal for browsers that can't run DeepFilterNet: spectral subtraction. The noise profile is learned from the quietest 10% of the
 // recording (the pauses between words). Each frequency is reduced by at most 18 dB and gains are smoothed over
 // time and frequency: removing more than that is what makes cleaned-up voices sound watery and robotic.
 function denoise(audio) {
@@ -174,7 +204,7 @@ function encodeWav(audio) {
   for (let i = 0; i < len; i++) for (let c = 0; c < ch; c++) {
     // tiny triangular dither hides 16-bit rounding hiss in quiet passages
     const s = Math.max(-1, Math.min(1, chans[c][i] + (Math.random() - Math.random()) / 32768));
-    view.setInt16(o, s < 0 ? s * 0x8000 : s * 0x7FFF, true); o += 2;
+    view.setInt16(o, Math.round(s < 0 ? s * 0x8000 : s * 0x7FFF), true); o += 2;
   }
   return new Blob([view], { type: 'audio/wav' });
 }
