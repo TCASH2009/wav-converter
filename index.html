@@ -1,0 +1,73 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Convert to WAV</title>
+<style>
+  body { font-family: system-ui, sans-serif; max-width: 540px; margin: 60px auto; padding: 0 16px; color: #222; }
+  #drop { display: block; border: 2px dashed #888; border-radius: 12px; padding: 48px 16px; text-align: center; cursor: pointer; }
+  #drop.over, #drop:focus-within { background: #eef; }
+  small { color: #666; }
+</style>
+</head>
+<body>
+<h1>Convert to WAV</h1>
+<label id="drop">
+  Drop an audio or video file here, or click to choose (max 500 MB)
+  <input id="file" type="file" accept="audio/*,video/*" style="position:absolute;opacity:0;width:1px">
+</label>
+<p id="msg" role="status" aria-live="polite"></p>
+<small>Your file is converted on your own device. Nothing is uploaded.</small>
+
+<script>
+const MAX_BYTES = 500 * 1024 * 1024;
+const drop = document.getElementById('drop'), input = document.getElementById('file'), msg = document.getElementById('msg');
+
+drop.ondragover = e => { e.preventDefault(); drop.classList.add('over'); };
+drop.ondragleave = () => drop.classList.remove('over');
+drop.ondrop = e => { e.preventDefault(); drop.classList.remove('over'); convert(e.dataTransfer.files[0]); };
+input.onchange = () => { convert(input.files[0]); input.value = ''; };
+
+async function convert(file) {
+  if (!file) return;
+  if (file.size > MAX_BYTES) { msg.textContent = 'That file is over 500 MB.'; return; }
+  msg.textContent = 'Converting ' + file.name + '...';
+  try {
+    const ctx = new AudioContext();
+    const audio = await ctx.decodeAudioData(await file.arrayBuffer());
+    ctx.close();
+    const a = document.createElement('a');
+    a.href = URL.createObjectURL(encodeWav(audio));
+    a.download = file.name.replace(/\.[^.]*$/, '') + '.wav';
+    a.click();
+    setTimeout(() => URL.revokeObjectURL(a.href), 60000);
+    msg.textContent = 'Done: ' + a.download;
+  } catch (err) {
+    // shortcut: the browser's own decoder covers common formats (mp3, m4a, aac, ogg, flac, wav, mp4/mov audio); rarer ones need a server with ffmpeg
+    msg.textContent = 'Could not convert this file. Your browser may not support its format, or it has no audio. (' + (err.message || err) + ')';
+  }
+}
+
+// 16-bit PCM WAV from a decoded AudioBuffer
+function encodeWav(audio) {
+  const ch = audio.numberOfChannels, len = audio.length, dataBytes = len * ch * 2;
+  if (dataBytes + 36 > 0xFFFFFFFF) throw new Error('result would be over the 4 GB WAV limit');
+  const view = new DataView(new ArrayBuffer(44 + dataBytes));
+  const str = (o, s) => { for (let i = 0; i < s.length; i++) view.setUint8(o + i, s.charCodeAt(i)); };
+  str(0, 'RIFF'); view.setUint32(4, 36 + dataBytes, true); str(8, 'WAVE');
+  str(12, 'fmt '); view.setUint32(16, 16, true); view.setUint16(20, 1, true); view.setUint16(22, ch, true);
+  view.setUint32(24, audio.sampleRate, true); view.setUint32(28, audio.sampleRate * ch * 2, true);
+  view.setUint16(32, ch * 2, true); view.setUint16(34, 16, true);
+  str(36, 'data'); view.setUint32(40, dataBytes, true);
+  const chans = [...Array(ch)].map((_, c) => audio.getChannelData(c));
+  let o = 44;
+  for (let i = 0; i < len; i++) for (let c = 0; c < ch; c++) {
+    const s = Math.max(-1, Math.min(1, chans[c][i]));
+    view.setInt16(o, s < 0 ? s * 0x8000 : s * 0x7FFF, true); o += 2;
+  }
+  return new Blob([view], { type: 'audio/wav' });
+}
+</script>
+</body>
+</html>
