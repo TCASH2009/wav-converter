@@ -13,7 +13,7 @@
 </head>
 <body>
 <h1>Convert to WAV</h1>
-<p>Outputs 3CX-ready WAV (PCM, 8 kHz, 16-bit, mono), with the voice cleaned up for phone playback: rumble removed, speech made clearer, volume evened out and normalized.</p>
+<p>Outputs 3CX-ready WAV (PCM, 8 kHz, 16-bit, mono), with the voice cleaned up for phone playback: background noise and rumble removed, speech made clearer, volume evened out and normalized.</p>
 <label id="drop">
   Drop an audio or video file here, or click to choose (max 500 MB)
   <input id="file" type="file" accept="audio/*,video/*" style="position:absolute;opacity:0;width:1px">
@@ -38,8 +38,9 @@ async function convert(file) {
     const ctx = new AudioContext();
     const audio = await ctx.decodeAudioData(await file.arrayBuffer());
     ctx.close();
-    msg.textContent = 'Cleaning up the voice...';
-    const out = normalize(await resample8k(await enhanceVoice(audio)));
+    msg.textContent = 'Removing background noise and cleaning up the voice...';
+    await new Promise(r => setTimeout(r, 30)); // let the message paint before the long noise-removal loop
+    const out = normalize(await polish(denoise(await resample8k(await bandLimit(audio)))));
     const a = document.createElement('a');
     a.href = URL.createObjectURL(encodeWav(out));
     a.download = file.name.replace(/\.[^.]*$/, '') + '.wav';
@@ -52,21 +53,92 @@ async function convert(file) {
   }
 }
 
-// Phone-voice clean-up at the original sample rate, mixed to mono: cut rumble, lift speech presence,
-// even out loud and quiet words, and cut everything above 3.4 kHz so nothing aliases at 8 kHz.
-async function enhanceVoice(audio) {
-  const oc = new OfflineAudioContext(1, audio.length, audio.sampleRate);
+function biquad(oc, type, freq, Q, gain = 0) {
+  const b = oc.createBiquadFilter(); b.type = type; b.frequency.value = freq; b.Q.value = Q; b.gain.value = gain; return b;
+}
+function render(oc, audio, chain) {
   const src = oc.createBufferSource(); src.buffer = audio;
-  const node = (type, freq, Q, gain = 0) => {
-    const b = oc.createBiquadFilter(); b.type = type; b.frequency.value = freq; b.Q.value = Q; b.gain.value = gain; return b;
-  };
-  const comp = oc.createDynamicsCompressor();
-  comp.threshold.value = -24; comp.knee.value = 10; comp.ratio.value = 3; comp.attack.value = 0.005; comp.release.value = 0.25;
-  const chain = [node('highpass', 100, 0.707), node('highpass', 100, 0.707), node('peaking', 2500, 1, 3),
-                 node('lowpass', 3400, 0.707), node('lowpass', 3400, 0.707), comp, oc.destination];
-  chain.reduce((a, b) => (a.connect(b), b), src);
+  [...chain, oc.destination].reduce((a, b) => (a.connect(b), b), src);
   src.start();
   return oc.startRendering();
+}
+
+// At the original sample rate, mixed to mono: cut rumble below 100 Hz, and cut above 3.6 kHz with a steep
+// 8th-order Butterworth so the voice stays bright up to the 8 kHz format's limit without aliasing grit.
+function bandLimit(audio) {
+  const oc = new OfflineAudioContext(1, audio.length, audio.sampleRate);
+  return render(oc, audio, [biquad(oc, 'highpass', 100, 0.707), biquad(oc, 'highpass', 100, 0.707),
+    ...[0.5098, 0.6013, 0.9000, 2.5629].map(q => biquad(oc, 'lowpass', 3600, q))]);
+}
+
+// At 8 kHz: lift speech presence, then even out loud and quiet words
+function polish(audio) {
+  const oc = new OfflineAudioContext(1, audio.length, 8000);
+  const comp = oc.createDynamicsCompressor();
+  comp.threshold.value = -24; comp.knee.value = 10; comp.ratio.value = 3; comp.attack.value = 0.005; comp.release.value = 0.25;
+  return render(oc, audio, [biquad(oc, 'peaking', 2500, 1, 3), comp]);
+}
+
+// Background noise removal by spectral subtraction. The noise profile is learned from the quietest 10% of the
+// recording (the pauses between words). Each frequency is reduced by at most 18 dB and gains are smoothed over
+// time and frequency: removing more than that is what makes cleaned-up voices sound watery and robotic.
+function denoise(audio) {
+  const x = audio.getChannelData(0), N = 256, H = 64, B = N / 2 + 1, FLOOR = 0.125, OVER = 2;
+  const p = new Float64Array(x.length + 2 * N); p.set(x, N);
+  const F = Math.floor((p.length - N) / H) + 1;
+  const win = Float64Array.from({ length: N }, (_, i) => 0.5 - 0.5 * Math.cos(2 * Math.PI * i / N));
+  const re = new Float64Array(N), im = new Float64Array(N);
+  const spectrum = f => { for (let i = 0; i < N; i++) { re[i] = p[f * H + i] * win[i]; im[i] = 0; } fft(re, im, false); };
+
+  const energy = new Float64Array(F);
+  for (let f = 0; f < F; f++) { let e = 0; for (let i = 0; i < N; i++) { const v = p[f * H + i] * win[i]; e += v * v; } energy[f] = e; }
+  const live = [...energy.keys()].filter(f => energy[f] > 1e-10).sort((a, b) => energy[a] - energy[b]);
+  if (live.length < 10) return audio; // silence or too short to learn noise from
+  const quiet = live.slice(0, Math.max(5, Math.floor(live.length / 10)));
+  const noise = new Float64Array(B);
+  for (const f of quiet) { spectrum(f); for (let k = 0; k < B; k++) noise[k] += (re[k] * re[k] + im[k] * im[k]) / quiet.length; }
+
+  const out = new Float64Array(p.length), prev = new Float64Array(B).fill(1), g = new Float64Array(B);
+  for (let f = 0; f < F; f++) {
+    spectrum(f);
+    for (let k = 0; k < B; k++) {
+      const pow = re[k] * re[k] + im[k] * im[k] + 1e-20;
+      g[k] = Math.max(FLOOR, Math.sqrt(Math.max(0, 1 - OVER * noise[k] / pow)));
+    }
+    for (let k = 0; k < B; k++) {
+      const s = (g[Math.max(0, k - 1)] + 2 * g[k] + g[Math.min(B - 1, k + 1)]) / 4;
+      prev[k] = 0.5 * prev[k] + 0.5 * s;
+      re[k] *= prev[k]; im[k] *= prev[k];
+      if (k > 0 && k < N / 2) { re[N - k] *= prev[k]; im[N - k] *= prev[k]; }
+    }
+    fft(re, im, true);
+    for (let i = 0; i < N; i++) out[f * H + i] += re[i] / N * win[i] / 1.5; // Hann² at 75% overlap sums to 1.5
+  }
+  x.set(out.subarray(N, N + x.length));
+  return audio;
+}
+
+// In-place radix-2 complex FFT (unscaled; inverse needs dividing by n)
+function fft(re, im, inverse) {
+  const n = re.length;
+  for (let i = 1, j = 0; i < n; i++) {
+    let bit = n >> 1;
+    for (; j & bit; bit >>= 1) j ^= bit;
+    j ^= bit;
+    if (i < j) { [re[i], re[j]] = [re[j], re[i]]; [im[i], im[j]] = [im[j], im[i]]; }
+  }
+  for (let len = 2; len <= n; len <<= 1) {
+    const ang = (inverse ? 2 : -2) * Math.PI / len, wr = Math.cos(ang), wi = Math.sin(ang);
+    for (let i = 0; i < n; i += len) {
+      let cr = 1, ci = 0;
+      for (let k = 0; k < len / 2; k++) {
+        const a = i + k, b = a + len / 2;
+        const tr = re[b] * cr - im[b] * ci, ti = re[b] * ci + im[b] * cr;
+        re[b] = re[a] - tr; im[b] = im[a] - ti; re[a] += tr; im[a] += ti;
+        const t = cr * wr - ci * wi; ci = cr * wi + ci * wr; cr = t;
+      }
+    }
+  }
 }
 
 // 3CX prompt format is 8 kHz mono
