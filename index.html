@@ -38,7 +38,8 @@ async function convert(file) {
   if (file.size > MAX_BYTES) { msg.textContent = 'That file is over 500 MB.'; return; }
   msg.textContent = 'Converting ' + file.name + '...';
   try {
-    const ctx = new AudioContext();
+    // decode straight to 48 kHz (the decoder resamples cleanly; the later 48 kHz step then changes no rate)
+    const ctx = new AudioContext({ sampleRate: 48000 });
     const audio = await ctx.decodeAudioData(await file.arrayBuffer());
     ctx.close();
     msg.textContent = 'Removing background noise...';
@@ -48,7 +49,7 @@ async function convert(file) {
     catch (e) { ai = false; console.warn('DeepFilterNet unavailable, using the basic noise filter:', e); }
     msg.textContent = 'Cleaning up the voice...';
     await new Promise(r => setTimeout(r, 30)); // let the message paint
-    let out = await resample8k(await bandLimit(voice));
+    let out = to8k(voice);
     if (clean.checked && !ai) out = denoise(out);
     out = normalize(await polish(out));
     const a = document.createElement('a');
@@ -94,11 +95,26 @@ function deepFilter(samples) {
   });
 }
 
-// Cut above 3.6 kHz with a steep 8th-order Butterworth so the voice stays bright up to the 8 kHz format's limit
-// without aliasing grit
-function bandLimit(audio) {
-  const oc = new OfflineAudioContext(1, audio.length, audio.sampleRate);
-  return render(oc, audio, [0.5098, 0.6013, 0.9000, 2.5629].map(q => biquad(oc, 'lowpass', 3600, q)));
+// 48 kHz to 8 kHz, the highest rate 3CX accepts. A 721-tap Kaiser-windowed sinc keeps the voice flat up to
+// 3.8 kHz (as close to the 4 kHz limit as possible) and removes everything above 4.2 kHz by 80 dB, so nothing
+// folds back as grit. The browser's own resampler is far softer than this.
+function to8k(audio) {
+  const x = audio.getChannelData(0), R = 6, TAPS = 721, M = (TAPS - 1) / 2, fc = 4000 / 48000, beta = 7.86;
+  const i0 = v => { let s = 1, t = 1; for (let k = 1; k < 40; k++) { t *= (v / 2 / k) ** 2; s += t; } return s; };
+  const h = Float64Array.from({ length: TAPS }, (_, n) => {
+    const m = n - M, sinc = m === 0 ? 2 * fc : Math.sin(2 * Math.PI * fc * m) / (Math.PI * m);
+    return sinc * i0(beta * Math.sqrt(1 - (m / M) ** 2));
+  });
+  const sum = h.reduce((a, b) => a + b, 0);
+  for (let n = 0; n < TAPS; n++) h[n] /= sum;
+  const out = new AudioBuffer({ length: Math.max(1, Math.ceil(x.length / R)), numberOfChannels: 1, sampleRate: 8000 });
+  const y = out.getChannelData(0);
+  for (let j = 0; j < y.length; j++) {
+    const c = j * R - M; let s = 0;
+    for (let n = Math.max(0, -c), end = Math.min(TAPS, x.length - c); n < end; n++) s += h[n] * x[c + n];
+    y[j] = s;
+  }
+  return out;
 }
 
 // At 8 kHz: lift speech presence, then even out loud and quiet words
@@ -171,13 +187,6 @@ function fft(re, im, inverse) {
   }
 }
 
-// 3CX prompt format is 8 kHz mono
-async function resample8k(audio) {
-  const oc = new OfflineAudioContext(1, Math.max(1, Math.ceil(audio.duration * 8000)), 8000);
-  const src = oc.createBufferSource();
-  src.buffer = audio; src.connect(oc.destination); src.start();
-  return oc.startRendering();
-}
 
 // Bring the loudest point to -1 dBFS so every prompt plays at full, unclipped volume
 function normalize(audio) {
