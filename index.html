@@ -13,7 +13,7 @@
 </head>
 <body>
 <h1>Convert to WAV</h1>
-<p>Outputs 3CX-ready WAV: PCM, 8 kHz, 16-bit, mono.</p>
+<p>Outputs 3CX-ready WAV (PCM, 8 kHz, 16-bit, mono), with the voice cleaned up for phone playback: rumble removed, speech made clearer, volume evened out and normalized.</p>
 <label id="drop">
   Drop an audio or video file here, or click to choose (max 500 MB)
   <input id="file" type="file" accept="audio/*,video/*" style="position:absolute;opacity:0;width:1px">
@@ -38,12 +38,10 @@ async function convert(file) {
     const ctx = new AudioContext();
     const audio = await ctx.decodeAudioData(await file.arrayBuffer());
     ctx.close();
-    // 3CX prompt format: PCM, 8 kHz, 16-bit, mono. Rendering into a 1-channel 8 kHz context resamples and mixes down.
-    const oc = new OfflineAudioContext(1, Math.max(1, Math.ceil(audio.duration * 8000)), 8000);
-    const src = oc.createBufferSource();
-    src.buffer = audio; src.connect(oc.destination); src.start();
+    msg.textContent = 'Cleaning up the voice...';
+    const out = normalize(await resample8k(await enhanceVoice(audio)));
     const a = document.createElement('a');
-    a.href = URL.createObjectURL(encodeWav(await oc.startRendering()));
+    a.href = URL.createObjectURL(encodeWav(out));
     a.download = file.name.replace(/\.[^.]*$/, '') + '.wav';
     a.click();
     setTimeout(() => URL.revokeObjectURL(a.href), 60000);
@@ -52,6 +50,40 @@ async function convert(file) {
     // shortcut: the browser's own decoder covers common formats (mp3, m4a, aac, ogg, flac, wav, mp4/mov audio); rarer ones need a server with ffmpeg
     msg.textContent = 'Could not convert this file. Your browser may not support its format, or it has no audio. (' + (err.message || err) + ')';
   }
+}
+
+// Phone-voice clean-up at the original sample rate, mixed to mono: cut rumble, lift speech presence,
+// even out loud and quiet words, and cut everything above 3.4 kHz so nothing aliases at 8 kHz.
+async function enhanceVoice(audio) {
+  const oc = new OfflineAudioContext(1, audio.length, audio.sampleRate);
+  const src = oc.createBufferSource(); src.buffer = audio;
+  const node = (type, freq, Q, gain = 0) => {
+    const b = oc.createBiquadFilter(); b.type = type; b.frequency.value = freq; b.Q.value = Q; b.gain.value = gain; return b;
+  };
+  const comp = oc.createDynamicsCompressor();
+  comp.threshold.value = -24; comp.knee.value = 10; comp.ratio.value = 3; comp.attack.value = 0.005; comp.release.value = 0.25;
+  const chain = [node('highpass', 100, 0.707), node('highpass', 100, 0.707), node('peaking', 2500, 1, 3),
+                 node('lowpass', 3400, 0.707), node('lowpass', 3400, 0.707), comp, oc.destination];
+  chain.reduce((a, b) => (a.connect(b), b), src);
+  src.start();
+  return oc.startRendering();
+}
+
+// 3CX prompt format is 8 kHz mono
+async function resample8k(audio) {
+  const oc = new OfflineAudioContext(1, Math.max(1, Math.ceil(audio.duration * 8000)), 8000);
+  const src = oc.createBufferSource();
+  src.buffer = audio; src.connect(oc.destination); src.start();
+  return oc.startRendering();
+}
+
+// Bring the loudest point to -1 dBFS so every prompt plays at full, unclipped volume
+function normalize(audio) {
+  const d = audio.getChannelData(0);
+  let peak = 0;
+  for (let i = 0; i < d.length; i++) peak = Math.max(peak, Math.abs(d[i]));
+  if (peak > 0) { const g = 0.891 / peak; for (let i = 0; i < d.length; i++) d[i] *= g; }
+  return audio;
 }
 
 // 16-bit PCM WAV from a decoded AudioBuffer
@@ -68,7 +100,8 @@ function encodeWav(audio) {
   const chans = [...Array(ch)].map((_, c) => audio.getChannelData(c));
   let o = 44;
   for (let i = 0; i < len; i++) for (let c = 0; c < ch; c++) {
-    const s = Math.max(-1, Math.min(1, chans[c][i]));
+    // tiny triangular dither hides 16-bit rounding hiss in quiet passages
+    const s = Math.max(-1, Math.min(1, chans[c][i] + (Math.random() - Math.random()) / 32768));
     view.setInt16(o, s < 0 ? s * 0x8000 : s * 0x7FFF, true); o += 2;
   }
   return new Blob([view], { type: 'audio/wav' });
